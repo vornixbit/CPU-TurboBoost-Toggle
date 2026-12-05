@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release (e.g. v2.0.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+
+      - name: Resolve version from tag
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
+          if ($tag -notmatch '^v\d+(\.\d+){1,3}$') {
+            throw "Refusing to build: '$tag' is not a stable numeric v tag"
+          }
+          $version = $tag.Substring(1)
+          foreach ($part in $version.Split('.')) {
+            if ([int]$part -gt 65534) { throw "Version component $part exceeds 65534" }
+          }
+          $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($cargoVersion -ne $version) {
+            throw "Tag version $version does not match Cargo.toml version $cargoVersion"
+          }
+          "TAG=$tag" >> $env:GITHUB_ENV
+          "VERSION=$version" >> $env:GITHUB_ENV
+          "TT_VERSION=$version" >> $env:GITHUB_ENV
+          Write-Host "Releasing $tag"
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Prepare portable executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path publish | Out-Null
+          Copy-Item 'target\release\turbo-toggle.exe' 'publish\TurboToggle-portable.exe' -Force
+          $mb = [math]::Round((Get-Item 'publish\TurboToggle-portable.exe').Length / 1MB, 2)
+          if ($mb -ge 5) { throw "Unexpected portable size: $mb MB" }
+
+      - name: Install Inno Setup 7.1.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'
+          $file = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.1-x64.exe'
+          Invoke-WebRequest -Uri $url -OutFile $file -UseBasicParsing
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash
+          if ($hash -ne '8A5A6711C3766A6E5FB74F280BA0E3551E719CE94538D901FDBD1F8F9920B3F0') {
+            throw "Inno Setup checksum mismatch: $hash"
+          }
+          Start-Process -FilePath $file -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait
+          $candidates = @(
+            "$env:ProgramFiles\Inno Setup 7\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe"
+          )
+          $iscc = $null
+          for ($attempt = 0; $attempt -lt 30 -and -not $iscc; $attempt++) {
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $iscc) { Start-Sleep -Seconds 1 }
+          }
+          if (-not $iscc) { throw 'ISCC.exe was not found after installing Inno Setup' }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:ISCC "/DMyAppVersion=$env:VERSION" 'installer\TurboToggle.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
+          $setup = "publish\TurboToggle-$env:VERSION-setup.exe"
+          if (-not (Test-Path $setup)) { throw "$setup was not produced" }
+
+      - name: Compute checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(
+            'publish\TurboToggle-portable.exe',
+            "publish\TurboToggle-$env:VERSION-setup.exe"
+          )
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash $file -Algorithm SHA256).Hash
+            "$hash  $(Split-Path $file -Leaf)"
+          }
+          $lines | Set-Content -Path 'publish\SHA256SUMS.txt' -Encoding ascii
+          Get-Content 'publish\SHA256SUMS.txt'
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: TurboToggle-release
+          path: |
+            publish/TurboToggle-portable.exe
+            publish/TurboToggle-*-setup.exe
+            publish/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG
+          $version = $env:VERSION
+          $repo = $env:GITHUB_REPOSITORY
+          $checksums = Get-Content 'publish\SHA256SUMS.txt' -Raw
+          $notes = @"
+          Automated build of Turbo Toggle ${tag}.
+
+          Assets:
+          - TurboToggle-portable.exe - portable single-file executable.
+          - TurboToggle-${version}-setup.exe - Inno Setup installer (x64).
+
+          SHA-256:
+          $checksums
+
+          Portable: download TurboToggle-portable.exe and run it. Administrator privileges and a UAC prompt are required.
+
+          Installer: download the setup executable, run it, and follow the wizard. Settings live in %APPDATA%\TurboToggle.
+          "@
+
+          gh release view $tag --repo $repo *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag 'publish\TurboToggle-portable.exe' --repo $repo --clobber
+            gh release upload $tag "publish\TurboToggle-$version-setup.exe" --repo $repo --clobber
+            gh release upload $tag 'publish\SHA256SUMS.txt' --repo $repo --clobber
+            gh release edit $tag --repo $repo --notes $notes
+          } else {
+            gh release create $tag `
+              'publish\TurboToggle-portable.exe' `
+              "publish\TurboToggle-$version-setup.exe" `
+              'publish\SHA256SUMS.txt' `
+              --repo $repo --verify-tag --title "Turbo Toggle $tag" --notes $notes
+          }

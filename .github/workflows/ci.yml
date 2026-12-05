@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - ".gitignore"
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - ".gitignore"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Verify portable executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'target\release\turbo-toggle.exe'
+          if (-not (Test-Path $exe)) { throw 'turbo-toggle.exe was not produced' }
+          $mb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+          Write-Host "turbo-toggle.exe: $mb MB"
+          if ($mb -ge 5) { throw "Unexpected executable size: $mb MB" }
+
+      - name: Smoke start
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'target\release\turbo-toggle.exe').Path
+          $log = "$env:LOCALAPPDATA\TurboToggle\error.log"
+          Remove-Item $log -Force -ErrorAction SilentlyContinue
+          $process = $null
+          try {
+            $process = Start-Process -FilePath $exe -PassThru -ErrorAction Stop
+          } catch {
+            if ($_.Exception.Message -match 'canceled by the user|elevat|740') {
+              Write-Host "elevation unavailable - start check skipped"
+              exit 0
+            }
+            throw
+          }
+          Start-Sleep -Seconds 5
+          if ($process.HasExited) {
+            if ($process.ExitCode -ne 0) { throw "turbo-toggle.exe exited with $($process.ExitCode)" }
+            if ((Test-Path $log) -and (Get-Item $log).Length -gt 0) {
+              throw "startup error: $(Get-Content $log -Raw)"
+            }
+            Write-Warning 'exited 0 (single-instance/dialog path) - inconclusive'
+          } else {
+            Write-Host 'started successfully'
+            Stop-Process -Id $process.Id -Force
+          }
+
+      - name: Install Inno Setup 7.1.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'
+          $file = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.1-x64.exe'
+          Invoke-WebRequest -Uri $url -OutFile $file -UseBasicParsing
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash
+          if ($hash -ne '8A5A6711C3766A6E5FB74F280BA0E3551E719CE94538D901FDBD1F8F9920B3F0') {
+            throw "Inno Setup checksum mismatch: $hash"
+          }
+          Start-Process -FilePath $file -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait
+          $candidates = @(
+            "$env:ProgramFiles\Inno Setup 7\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe"
+          )
+          $iscc = $null
+          for ($attempt = 0; $attempt -lt 30 -and -not $iscc; $attempt++) {
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $iscc) { Start-Sleep -Seconds 1 }
+          }
+          if (-not $iscc) { throw 'ISCC.exe was not found after installing Inno Setup' }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+          Write-Host "ISCC: $iscc"
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          & $env:ISCC "/DMyAppVersion=$version" 'installer\TurboToggle.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
+          $setup = "publish\TurboToggle-$version-setup.exe"
+          if (-not (Test-Path $setup)) { throw "$setup was not produced" }
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: TurboToggle-win-x64-portable
+          path: target/release/turbo-toggle.exe
+          if-no-files-found: error
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: TurboToggle-win-x64-setup
+          path: publish/TurboToggle-*-setup.exe
+          if-no-files-found: error
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: RustSec advisory check
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
